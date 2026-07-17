@@ -7,7 +7,7 @@ Spooler Python qui surveille des dossiers locaux et transfère automatiquement l
 ## Fonctionnement
 
 - Chaque **job** mappe un dossier local vers un chemin distant sur le NAS (`/NomDuPartage/sous/dossier`).
-- Un fichier n'est transféré que s'il est **stable** : son `mtime` n'a pas changé depuis `STABILITY_SECONDS` secondes et son extension n'est pas dans la liste de temporaires (`.part`, `.tmp`, `.crdownload`…).
+- Un fichier n'est transféré que s'il est **stable** : son `mtime` n'a pas changé depuis `STABILITY_SECONDS` secondes, son extension n'est pas dans la liste de temporaires (`.part`, `.tmp`, `.crdownload`…), et aucun fichier `*.lock` n'est présent dans son dossier.
 - Après un upload réussi : le fichier est **déplacé** dans `.homeos_sent/` (ou **supprimé** si `delete_after: true`).
 - En cas d'échec réseau : le fichier reste en place et sera retenté au prochain scan. Le spooler ne crashe jamais.
 

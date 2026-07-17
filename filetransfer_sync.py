@@ -222,6 +222,9 @@ def _scan_job(job: SyncJob, transport: Transport, stability: float) -> int:
             continue
         if not _is_stable(path, stability):
             continue
+        if any(path.parent.glob("*.lock")):
+            log.debug("[%s] ignoré (lock présent) : %s", job.name, path.name)
+            continue
 
         rel = path.relative_to(job.local)
         remote_dir = _remote_dir_for(job, rel)
