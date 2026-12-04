@@ -32,4 +32,12 @@ SYNC_JOBS = [
         "ignore_ext": [".tmp"],
         "delete_after": True,                # supprime localement après envoi
     },
+    {
+        "name": "sensors_db",
+        "local": "~/homeos/data",            # dossier contenant cache.db (SQLite)
+        "remote": "/backup/sensors",
+        "mode": "backup",                    # copie régulière, source jamais touchée
+        "interval": 3600,                    # secondes entre deux sauvegardes
+        "ignore_ext": [".txt"],              # ne sauvegarder que la base
+    },
 ]

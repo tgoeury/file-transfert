@@ -10,6 +10,18 @@ Spooler Python qui surveille des dossiers locaux et transfère automatiquement l
 - Un fichier n'est transféré que s'il est **stable** : son `mtime` n'a pas changé depuis `STABILITY_SECONDS` secondes, son extension n'est pas dans la liste de temporaires (`.part`, `.tmp`, `.crdownload`…), et aucun fichier `*.lock` n'est présent dans son dossier.
 - Après un upload réussi : le fichier est **déplacé** dans `.homeos_sent/` (ou **supprimé** si `delete_after: true`).
 - En cas d'échec réseau : le fichier reste en place et sera retenté au prochain scan. Le spooler ne crashe jamais.
+- Côté NAS, l'écriture est atomique (SMB) : upload vers `<nom>.part` puis renommage. Un fichier existant du même nom est remplacé.
+
+### Mode `backup` (sauvegarde régulière)
+
+Un job avec `"mode": "backup"` envoie ses fichiers toutes les `interval` secondes **sans jamais toucher à la source** (pas de déplacement, pas de suppression). Utile pour sauvegarder une base de données qui continue d'être utilisée.
+
+- Le fichier distant est écrasé à chaque envoi (une seule version sur le NAS ; pour un historique, utiliser les snapshots Btrfs / Hyper Backup du Synology).
+- Un fichier inchangé depuis le dernier envoi réussi n'est pas renvoyé (l'état est gardé en mémoire : tout est renvoyé une fois au redémarrage).
+- Les **bases SQLite** (détectées par leur en-tête, quelle que soit l'extension) sont copiées via un snapshot cohérent (API `backup` de SQLite), qui inclut le contenu du `-wal` et ne bloque pas l'application qui écrit dedans. Les fichiers `-wal`, `-shm` et `-journal` ne sont pas envoyés séparément. Le dossier doit être accessible en écriture (pas de montage `:ro`) : un lecteur SQLite en mode WAL doit pouvoir écrire le `-shm`.
+- Les autres fichiers doivent être stables (`STABILITY_SECONDS`) pour être envoyés, comme en mode normal.
+- En cas d'échec, le job est retenté après `SCAN_INTERVAL` au lieu d'attendre `interval`.
+- `delete_after` est interdit dans ce mode (erreur au démarrage).
 
 ---
 
@@ -59,8 +71,25 @@ SYNC_JOBS = [
         "delete_after": False,              # False = déplacer vers .homeos_sent/
         "ignore_ext": [".tmp"]
     },
+    {
+        "name": "sensors_db",
+        "local": "/data/sensors_db",
+        "remote": "/backup/sensors",
+        "mode": "backup",                   # sauvegarde régulière, source conservée
+        "interval": 3600,                   # toutes les heures
+    },
 ]
 ```
+
+| Clé de job | Défaut | Description |
+|---|---|---|
+| `name` | — | Nom affiché dans les logs |
+| `local` | — | Dossier local surveillé |
+| `remote` | — | Dossier distant (`/Partage/sous/dossier`) |
+| `mode` | `spool` | `spool` (transfert puis libération) ou `backup` (copie régulière) |
+| `interval` | — | Période en secondes, obligatoire en mode `backup` |
+| `delete_after` | `false` | `spool` uniquement : supprimer au lieu de déplacer vers `.homeos_sent/` |
+| `ignore_ext` | `.part .tmp .crdownload .partial` | Extensions ignorées |
 
 ---
 

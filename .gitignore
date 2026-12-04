@@ -30,3 +30,7 @@ Thumbs.db
 # Archives de test
 *.zip
 *.tar.gz
+
+# Fichiers locaux (ne pas versionner)
+config_ft.py
+docker-compose.yml

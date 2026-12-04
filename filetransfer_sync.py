@@ -10,6 +10,13 @@ Principe (spooler idempotent, crash-safe, compte NON-admin) :
   - après upload réussi : déplacement vers .homeos_sent/ (ou suppression) ;
   - en cas d'échec : on ne touche à rien -> retry au scan suivant.
 
+Deux modes par job :
+  - "spool" (défaut) : comportement ci-dessus, transfert unique.
+  - "backup"         : copie régulière toutes les `interval` secondes, la
+    source n'est jamais déplacée ni supprimée ; fichier non renvoyé s'il n'a
+    pas changé. Les bases SQLite sont copiées via un snapshot cohérent (API
+    backup), même si elles sont en cours d'écriture.
+
 Deux transports interchangeables, tous deux compatibles compte non-admin :
   - SmbTransport         : pur Python (smbprotocol), pas de montage, pas de root.
   - FileStationTransport : API DSM SYNO.FileStation.Upload (pur requests).
@@ -26,7 +33,9 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -67,6 +76,10 @@ log = logging.getLogger("homeos_sync")
 
 
 # --- Définition d'un job de synchro ------------------------------------------
+MODE_SPOOL = "spool"     # transfert unique puis déplacement/suppression locale
+MODE_BACKUP = "backup"   # copie régulière, la source n'est jamais touchée
+
+
 @dataclass
 class SyncJob:
     name: str
@@ -74,9 +87,26 @@ class SyncJob:
     remote: str                       # ex: "/music" ou "/data/sensors"
     ignore_ext: tuple[str, ...] = (".part", ".tmp", ".crdownload", ".partial")
     delete_after: bool = False        # False => déplacer vers .homeos_sent/
+    mode: str = MODE_SPOOL
+    interval: float | None = None     # backup : période en secondes
+    # État d'exécution (non configurable)
+    next_due: float = field(default=0.0, init=False)
+    last_sig: dict[Path, tuple] = field(default_factory=dict, init=False)
 
     @classmethod
     def from_dict(cls, d: dict) -> "SyncJob":
+        mode = d.get("mode", MODE_SPOOL)
+        if mode not in (MODE_SPOOL, MODE_BACKUP):
+            raise ValueError(f"[{d['name']}] mode inconnu : {mode!r} "
+                             f"({MODE_SPOOL} | {MODE_BACKUP})")
+        interval = d.get("interval")
+        if mode == MODE_BACKUP:
+            if not interval or float(interval) <= 0:
+                raise ValueError(f"[{d['name']}] mode backup : 'interval' "
+                                 "(secondes, > 0) obligatoire")
+            if d.get("delete_after"):
+                raise ValueError(f"[{d['name']}] mode backup : 'delete_after' "
+                                 "interdit (la source n'est jamais supprimée)")
         return cls(
             name=d["name"],
             local=Path(d["local"]).expanduser(),
@@ -84,6 +114,8 @@ class SyncJob:
             ignore_ext=tuple(e.lower() for e in d.get("ignore_ext",
                              (".part", ".tmp", ".crdownload", ".partial"))),
             delete_after=bool(d.get("delete_after", False)),
+            mode=mode,
+            interval=float(interval) if interval else None,
         )
 
 
@@ -123,7 +155,20 @@ class SmbTransport:
         remote_dir_unc = self._unc(remote_dir)
         smbclient.makedirs(remote_dir_unc, exist_ok=True)
         remote_file_unc = remote_dir_unc + "\\" + local_file.name
-        smb_shutil.copyfile(str(local_file), remote_file_unc)
+        # Écriture atomique : upload vers "<nom>.part" puis renommage côté
+        # serveur (rename atomique). Le fichier final n'est donc jamais
+        # visible à moitié écrit, et une éventuelle version existante n'est
+        # remplacée qu'une fois la nouvelle entièrement transférée.
+        remote_part_unc = remote_file_unc + ".part"
+        try:
+            smb_shutil.copyfile(str(local_file), remote_part_unc)
+            smbclient.replace(remote_part_unc, remote_file_unc)
+        except Exception:
+            try:
+                smbclient.remove(remote_part_unc)
+            except Exception:                          # noqa: BLE001
+                pass    # .part orphelin : il sera écrasé au prochain essai
+            raise
 
     def close(self) -> None:
         if self._connected:
@@ -205,14 +250,49 @@ def _remote_dir_for(job: SyncJob, rel: Path) -> str:
     return job.remote.rstrip("/") + "/" + sub
 
 
-def _scan_job(job: SyncJob, transport: Transport, stability: float) -> int:
-    if not job.local.is_dir():
-        log.warning("[%s] dossier local absent : %s", job.name, job.local)
-        return 0
+SQLITE_MAGIC = b"SQLite format 3\x00"
+SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 
-    sent_root = job.local / SENT_DIRNAME
-    transferred = 0
 
+def _is_sqlite(path: Path) -> bool:
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(len(SQLITE_MAGIC)) == SQLITE_MAGIC
+    except OSError:
+        return False
+
+
+def _signature(path: Path) -> tuple:
+    """Empreinte (mtime, taille) du fichier et de son éventuel -wal SQLite :
+    en mode WAL, les écritures vont dans le -wal tant qu'il n'y a pas de
+    checkpoint, le fichier principal peut donc rester inchangé."""
+    sig = []
+    for p in (path, path.with_name(path.name + "-wal")):
+        try:
+            st = p.stat()
+            sig.append((st.st_mtime_ns, st.st_size))
+        except FileNotFoundError:
+            sig.append(None)
+    return tuple(sig)
+
+
+def _sqlite_snapshot(src: Path, dst: Path) -> None:
+    """Copie cohérente d'une base SQLite en cours d'utilisation (API backup :
+    inclut le contenu du -wal, sans bloquer l'écrivain)."""
+    src_cx = sqlite3.connect(f"{src.resolve().as_uri()}?mode=ro", uri=True,
+                             timeout=30)
+    try:
+        dst_cx = sqlite3.connect(str(dst))
+        try:
+            src_cx.backup(dst_cx)
+        finally:
+            dst_cx.close()
+    finally:
+        src_cx.close()
+
+
+def _candidates(job: SyncJob, stability: float):
+    """Fichiers du job à traiter, avec leur chemin relatif."""
     for path in job.local.rglob("*"):
         if not path.is_file():
             continue
@@ -220,38 +300,92 @@ def _scan_job(job: SyncJob, transport: Transport, stability: float) -> int:
             continue
         if path.suffix.lower() in job.ignore_ext:
             continue
-        if not _is_stable(path, stability):
-            continue
+        if job.mode == MODE_BACKUP and path.name.endswith(SQLITE_SIDECARS):
+            continue          # inclus dans le snapshot de la base principale
         if any(path.parent.glob("*.lock")):
             log.debug("[%s] ignoré (lock présent) : %s", job.name, path.name)
             continue
+        # Une base SQLite en backup est copiée via un snapshot cohérent : pas
+        # besoin d'attendre qu'elle soit stable (elle ne le serait jamais).
+        if not (job.mode == MODE_BACKUP and _is_sqlite(path)) \
+                and not _is_stable(path, stability):
+            continue
+        yield path, path.relative_to(job.local)
 
-        rel = path.relative_to(job.local)
+
+def _spool_file(job: SyncJob, transport: Transport, path: Path, rel: Path,
+                remote_dir: str) -> None:
+    transport.upload(path, remote_dir)
+    # succès : on libère le fichier localement
+    if job.delete_after:
+        path.unlink(missing_ok=True)
+    else:
+        dest = job.local / SENT_DIRNAME / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(path), str(dest))
+
+
+def _backup_file(job: SyncJob, transport: Transport, path: Path,
+                 remote_dir: str) -> bool:
+    """Envoie une copie de path ; renvoie False si inchangé depuis le dernier
+    envoi réussi. La source n'est jamais modifiée."""
+    sig = _signature(path)
+    if job.last_sig.get(path) == sig:
+        return False
+    if _is_sqlite(path):
+        with tempfile.TemporaryDirectory(prefix="homeos_snap_") as tmp:
+            snap = Path(tmp) / path.name
+            _sqlite_snapshot(path, snap)
+            transport.upload(snap, remote_dir)
+    else:
+        transport.upload(path, remote_dir)
+    job.last_sig[path] = sig
+    return True
+
+
+def _scan_job(job: SyncJob, transport: Transport,
+              stability: float) -> tuple[int, int]:
+    """Renvoie (fichiers transférés, échecs)."""
+    if not job.local.is_dir():
+        log.warning("[%s] dossier local absent : %s", job.name, job.local)
+        return 0, 0
+
+    transferred = failed = 0
+    for path, rel in _candidates(job, stability):
         remote_dir = _remote_dir_for(job, rel)
         try:
-            transport.upload(path, remote_dir)
+            if job.mode == MODE_BACKUP:
+                if not _backup_file(job, transport, path, remote_dir):
+                    log.debug("[%s] inchangé : %s", job.name, rel)
+                    continue
+            else:
+                _spool_file(job, transport, path, rel, remote_dir)
         except Exception as exc:                       # noqa: BLE001
             log.error("[%s] échec %s -> %s : %s", job.name, rel, remote_dir, exc)
-            continue                                   # on retentera au prochain scan
-
-        # succès : on libère le fichier localement
-        if job.delete_after:
-            path.unlink(missing_ok=True)
-        else:
-            dest = sent_root / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(path), str(dest))
+            failed += 1
+            continue                                   # on retentera plus tard
 
         transferred += 1
         log.info("[%s] OK : %s -> %s/", job.name, rel, remote_dir)
 
-    return transferred
+    return transferred, failed
 
 
-def run_once(jobs: list[SyncJob], transport: Transport, stability: float) -> int:
+def run_once(jobs: list[SyncJob], transport: Transport, stability: float,
+             retry_delay: float | None = None) -> int:
+    """Traite les jobs donnés. Si retry_delay est fourni, replanifie chaque
+    job : période normale si tout a réussi, retry_delay sinon."""
     transport.connect()
+    total = 0
     try:
-        return sum(_scan_job(j, transport, stability) for j in jobs)
+        for job in jobs:
+            start = time.monotonic()
+            n, failed = _scan_job(job, transport, stability)
+            total += n
+            if retry_delay is not None:
+                period = job.interval if job.mode == MODE_BACKUP else retry_delay
+                job.next_due = start + (retry_delay if failed else period)
+        return total
     finally:
         transport.close()
 
@@ -290,12 +424,21 @@ def main() -> None:
         return
 
     log.info("Démarrage du spooler (scan toutes les %ds).", interval)
+    for job in jobs:
+        if job.mode == MODE_BACKUP:
+            log.info("[%s] sauvegarde toutes les %gs.", job.name, job.interval)
     while True:
-        try:
-            run_once(jobs, build_transport(), stability)
-        except Exception as exc:                       # noqa: BLE001
-            log.error("Scan en échec (NAS injoignable ?) : %s", exc)
-        time.sleep(interval)
+        now = time.monotonic()
+        due = [j for j in jobs if j.next_due <= now]
+        if due:
+            try:
+                run_once(due, build_transport(), stability, retry_delay=interval)
+            except Exception as exc:                   # noqa: BLE001
+                log.error("Scan en échec (NAS injoignable ?) : %s", exc)
+                for job in due:                        # on retentera plus tard
+                    job.next_due = now + interval
+        wait = min(j.next_due for j in jobs) - time.monotonic()
+        time.sleep(max(1.0, wait))
 
 
 if __name__ == "__main__":
