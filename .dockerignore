@@ -9,3 +9,4 @@ config.py
 *.zip
 .venv
 venv
+.env

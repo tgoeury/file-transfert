@@ -3,7 +3,10 @@
 # --- Accès NAS (compte NON-admin avec droits R/W sur les partages visés) ---
 NAS_HOST = "192.168.1.50"
 NAS_USER = "homeos"            # compte dédié non-admin
-NAS_PASS = "********"          # idéalement injecté via variable d'environnement
+# NAS_PASS : en production, ne pas le mettre ici -> définir la variable
+# d'environnement NAS_PASS (fichier .env + env_file dans docker-compose).
+# Si elle est définie, elle a priorité sur la valeur ci-dessous.
+NAS_PASS = ""                  # optionnel : uniquement pour un usage local/dev
 
 # Transport : "smb" (recommandé) ou "filestation"
 TRANSPORT = "smb"
@@ -34,10 +37,9 @@ SYNC_JOBS = [
     },
     {
         "name": "sensors_db",
-        "local": "~/homeos/data",            # dossier contenant cache.db (SQLite)
-        "remote": "/backup/sensors",
+        "local": "~/homeos/data/cache.db",   # fichier unique (backup uniquement)
+        "remote": "/backup/sensors",         # ou un dossier : tout son contenu
         "mode": "backup",                    # copie régulière, source jamais touchée
         "interval": 3600,                    # secondes entre deux sauvegardes
-        "ignore_ext": [".txt"],              # ne sauvegarder que la base
     },
 ]

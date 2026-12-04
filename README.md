@@ -54,7 +54,7 @@ Copier `config.example.py` en `config.py` (gitignored) et remplir les champs :
 ```python
 NAS_HOST = "192.168.1.50"       # IP ou nom d'hôte du NAS
 NAS_USER = "user"               # compte non-admin avec droits R/W
-NAS_PASS = "mot_de_passe"
+NAS_PASS = ""                    # optionnel, voir ci-dessous
 
 TRANSPORT = "smb"               # "smb" ou "filestation"
 NAS_PORT  = 5000                # pour filestation uniquement
@@ -84,12 +84,37 @@ SYNC_JOBS = [
 | Clé de job | Défaut | Description |
 |---|---|---|
 | `name` | — | Nom affiché dans les logs |
-| `local` | — | Dossier local surveillé |
+| `local` | — | Dossier local surveillé, ou fichier unique en mode `backup` (voir ci-dessous) |
 | `remote` | — | Dossier distant (`/Partage/sous/dossier`) |
 | `mode` | `spool` | `spool` (transfert puis libération) ou `backup` (copie régulière) |
 | `interval` | — | Période en secondes, obligatoire en mode `backup` |
 | `delete_after` | `false` | `spool` uniquement : supprimer au lieu de déplacer vers `.homeos_sent/` |
 | `ignore_ext` | `.part .tmp .crdownload .partial` | Extensions ignorées |
+
+### Sauvegarde d'un fichier unique
+
+En mode `backup`, `local` peut désigner directement un fichier (ex : une base SQLite).
+Il est envoyé sous son nom dans `remote`.
+
+```python
+{
+    "name": "save main db",
+    "local": "/data/dashboard_data/cache.db",
+    "remote": "/backup/databroker",
+    "mode": "backup",
+    "interval": 3600,
+},
+```
+
+> Sous Docker, monter le **dossier** de la base plutôt que le fichier seul : en mode WAL, les
+> dernières écritures sont dans `cache.db-wal` (à côté de la base), et un fichier monté seul
+> reste lié à l'ancien inode si l'application le remplace.
+
+### Mot de passe du NAS
+
+Si la variable d'environnement `NAS_PASS` est définie, elle a priorité sur la valeur de `config.py`.
+En production, laisser `NAS_PASS` vide dans `config.py` et injecter le mot de passe via l'environnement
+(voir [Docker Compose](#docker-compose)). `NAS_PASS` dans `config.py` reste utilisable pour un usage local.
 
 ---
 
@@ -126,6 +151,27 @@ Sans `config.py`, le container lit sa configuration depuis les variables d'envir
 | `NAS_HTTPS` | non | `false` | HTTPS pour filestation |
 | `STABILITY_SECONDS` | non | `15` | Délai de stabilité en secondes |
 | `SCAN_INTERVAL` | non | `30` | Intervalle de scan en secondes |
+
+### Docker Compose
+
+Configuration recommandée en production : `config.py` monté en lecture seule (sans mot de passe)
+et `NAS_PASS` fourni par un fichier `.env` (gitignored, exclu de l'image).
+
+```bash
+echo 'NAS_PASS=mot_de_passe' > .env
+chmod 600 .env
+```
+
+```yaml
+services:
+  file-transfer:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./config.py:/app/config.py:ro
+      - /chemin/local/music:/data/music
+```
 
 
 ---

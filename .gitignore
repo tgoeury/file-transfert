@@ -1,5 +1,6 @@
 # Identifiants — ne jamais versionner
 config.py
+.env
 
 # Fichiers envoyés (archive locale)
 .homeos_sent/

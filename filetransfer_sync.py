@@ -15,7 +15,8 @@ Deux modes par job :
   - "backup"         : copie régulière toutes les `interval` secondes, la
     source n'est jamais déplacée ni supprimée ; fichier non renvoyé s'il n'a
     pas changé. Les bases SQLite sont copiées via un snapshot cohérent (API
-    backup), même si elles sont en cours d'écriture.
+    backup), même si elles sont en cours d'écriture. En mode backup, `local`
+    peut aussi désigner un fichier unique (ex : une base SQLite).
 
 Deux transports interchangeables, tous deux compatibles compte non-admin :
   - SmbTransport         : pur Python (smbprotocol), pas de montage, pas de root.
@@ -42,34 +43,41 @@ from pathlib import Path
 from typing import Protocol
 
 # --- Config (depuis config.py, gitignored ; voir config.example.py) ----------
-# En mode Docker, config.py peut être absent : les variables d'environnement
-# NAS_HOST, NAS_USER, NAS_PASS et SYNC_JOBS (JSON) prennent le relais.
+# config.py est lu localement ou monté par Docker en /app/config.py.
+# S'il est absent, les variables d'environnement NAS_HOST, NAS_USER, NAS_PASS
+# et SYNC_JOBS (JSON) prennent le relais.
+# Dans tous les cas, la variable d'environnement NAS_PASS, si elle est définie,
+# a priorité sur la valeur de config.py (mot de passe hors du fichier en prod).
 try:
-    import config  # type: ignore      # monté par Docker (-v config.py:/app/config_docker.py)
+    import config  # type: ignore
 except ImportError:
-    try:
-        import config as config  # type: ignore   # exécution locale directe
-    except ImportError:
-        import types as _types
-        _required = [v for v in ("NAS_HOST", "NAS_USER", "NAS_PASS", "SYNC_JOBS")
-                     if not os.environ.get(v)]
-        if _required:
-            print(f"ERREUR : config_docker.py et config.py introuvables, "
-                  f"variables manquantes : {_required}\n"
-                  "Copie config.example.py -> config.py ou définis les variables d'env.",
-                  file=sys.stderr)
-            sys.exit(1)
-        config = _types.SimpleNamespace(  # type: ignore[assignment]
-            NAS_HOST=os.environ["NAS_HOST"],
-            NAS_USER=os.environ["NAS_USER"],
-            NAS_PASS=os.environ["NAS_PASS"],
-            TRANSPORT=os.environ.get("TRANSPORT", "smb"),
-            NAS_PORT=int(os.environ.get("NAS_PORT", "5000")),
-            NAS_HTTPS=os.environ.get("NAS_HTTPS", "false").lower() == "true",
-            STABILITY_SECONDS=int(os.environ.get("STABILITY_SECONDS", "15")),
-            SCAN_INTERVAL=int(os.environ.get("SCAN_INTERVAL", "30")),
-            SYNC_JOBS=json.loads(os.environ["SYNC_JOBS"]),
-        )
+    import types as _types
+    _required = [v for v in ("NAS_HOST", "NAS_USER", "NAS_PASS", "SYNC_JOBS")
+                 if not os.environ.get(v)]
+    if _required:
+        print(f"ERREUR : config.py introuvable, "
+              f"variables manquantes : {_required}\n"
+              "Copie config.example.py -> config.py ou définis les variables d'env.",
+              file=sys.stderr)
+        sys.exit(1)
+    config = _types.SimpleNamespace(  # type: ignore[assignment]
+        NAS_HOST=os.environ["NAS_HOST"],
+        NAS_USER=os.environ["NAS_USER"],
+        NAS_PASS=os.environ["NAS_PASS"],
+        TRANSPORT=os.environ.get("TRANSPORT", "smb"),
+        NAS_PORT=int(os.environ.get("NAS_PORT", "5000")),
+        NAS_HTTPS=os.environ.get("NAS_HTTPS", "false").lower() == "true",
+        STABILITY_SECONDS=int(os.environ.get("STABILITY_SECONDS", "15")),
+        SCAN_INTERVAL=int(os.environ.get("SCAN_INTERVAL", "30")),
+        SYNC_JOBS=json.loads(os.environ["SYNC_JOBS"]),
+    )
+
+if os.environ.get("NAS_PASS"):
+    config.NAS_PASS = os.environ["NAS_PASS"]
+elif not getattr(config, "NAS_PASS", None):
+    print("ERREUR : mot de passe NAS absent. Définis la variable d'environnement "
+          "NAS_PASS (recommandé) ou NAS_PASS dans config.py.", file=sys.stderr)
+    sys.exit(1)
 
 SENT_DIRNAME = ".homeos_sent"
 log = logging.getLogger("homeos_sync")
@@ -292,8 +300,13 @@ def _sqlite_snapshot(src: Path, dst: Path) -> None:
 
 
 def _candidates(job: SyncJob, stability: float):
-    """Fichiers du job à traiter, avec leur chemin relatif."""
-    for path in job.local.rglob("*"):
+    """Fichiers du job à traiter, avec leur chemin relatif (relatif au dossier
+    local, ou simple nom de fichier si `local` désigne un fichier unique)."""
+    if job.local.is_file():
+        paths, base = [job.local], job.local.parent
+    else:
+        paths, base = job.local.rglob("*"), job.local
+    for path in paths:
         if not path.is_file():
             continue
         if SENT_DIRNAME in path.parts:
@@ -310,7 +323,7 @@ def _candidates(job: SyncJob, stability: float):
         if not (job.mode == MODE_BACKUP and _is_sqlite(path)) \
                 and not _is_stable(path, stability):
             continue
-        yield path, path.relative_to(job.local)
+        yield path, path.relative_to(base)
 
 
 def _spool_file(job: SyncJob, transport: Transport, path: Path, rel: Path,
@@ -346,8 +359,15 @@ def _backup_file(job: SyncJob, transport: Transport, path: Path,
 def _scan_job(job: SyncJob, transport: Transport,
               stability: float) -> tuple[int, int]:
     """Renvoie (fichiers transférés, échecs)."""
-    if not job.local.is_dir():
-        log.warning("[%s] dossier local absent : %s", job.name, job.local)
+    if job.local.is_file():
+        # Fichier unique : uniquement en backup (en spool, le fichier serait
+        # déplacé après envoi et le job n'aurait plus rien à surveiller).
+        if job.mode != MODE_BACKUP:
+            log.warning("[%s] mode spool : 'local' doit être un dossier, "
+                        "pas un fichier : %s", job.name, job.local)
+            return 0, 0
+    elif not job.local.is_dir():
+        log.warning("[%s] chemin local introuvable : %s", job.name, job.local)
         return 0, 0
 
     transferred = failed = 0
